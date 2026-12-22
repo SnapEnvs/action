@@ -5,14 +5,19 @@ on:
       project:
         required: true
         type: string
+      force-full-build:
+        type: boolean
+        default: false
       api-url:
         type: string
         default: https://snapenvs.com
-      free-runner-disk:
-        description: Remove preinstalled toolchains the build does not use before building
-        type: boolean
-        default: true
     outputs:
+      build-skipped:
+        description: All images reused
+        value: ${{ jobs.preview.outputs.build-skipped }}
+      composition:
+        description: Per-artifact decisions and provenance
+        value: ${{ jobs.preview.outputs.composition }}
       preview-url:
         description: Preview URL
         value: ${{ jobs.preview.outputs.preview-url }}
@@ -37,6 +42,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
+      build-skipped: ${{ steps.deploy.outputs.build-skipped }}
+      composition: ${{ steps.deploy.outputs.composition }}
       preview-url: ${{ steps.deploy.outputs.preview-url }}
       environment-id: ${{ steps.deploy.outputs.environment-id }}
       configuration-revision: ${{ steps.deploy.outputs.configuration-revision }}
@@ -44,22 +51,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Free runner disk
-        if: inputs.free-runner-disk
-        shell: bash
-        run: |
-          set -euo pipefail
-          df -h / | tail -n 1
-          for path in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do
-            sudo rm -rf "$path" &
-          done
-          wait
-          docker image prune --all --force > /dev/null
-          df -h / | tail -n 1
       - name: Build and deploy preview
         id: deploy
-        uses: SnapEnvs/action@556829febfec353fb4038da28b812439c325f7f1
+        uses: SnapEnvs/action@e0bc8eea5fdeb418de8ecca75d5b9e47ef961ddb
         with:
+          force-full-build: ${{ inputs.force-full-build }}
           project: ${{ inputs.project }}
           api-url: ${{ inputs.api-url }}

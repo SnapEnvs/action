@@ -59,7 +59,7 @@ function fixture(overrides = {}) {
           imagePrefix: 'registry.example.test/team',
         }),
     ],
-    ['/api/v1/ci/build-failures', () => respond({ accepted: true })],
+    ['/api/v1/ci/build-reports', () => respond({ accepted: true })],
   ])
   const fetchImpl = async (input, options) => {
     const url = new URL(input)
@@ -113,6 +113,9 @@ test('deploy-only uses OIDC DEPLOY, sends only images and run ID, and exports ou
   assert.equal(outputs['preview-url'], deployed.previewUrl)
   assert.equal(outputs['configuration-revision'], '7')
   const released = f.calls.find((c) => c.url.pathname.endsWith('/github/releases'))
+  const report = f.calls.find((c) => c.url.pathname.endsWith('/build-reports')).body
+  assert.equal(report.status, 'SUCCEEDED')
+  assert.match(report.logs, /images supplied by the pipeline/)
   assert.deepEqual(released.body, { runId: 'execution', images: { web: image } })
   assert.equal(
     f.calls.find((c) => c.url.pathname.endsWith('/token/exchange')).body.purpose,
@@ -158,9 +161,8 @@ test('build mode publishes multiple immutable digests, renews expired credential
       commands.push(args)
       if (args[0] === 'build') f.advance(360000)
       if (args[0] === 'login') assert.equal(options.input, `credential-${f.exchanges()}`)
-      if (args[0] === 'image' && args[1] === 'inspect')
+      if (args[0] === 'image')
         return JSON.stringify([`${args[2].split(':run-')[0]}@sha256:${'a'.repeat(64)}`])
-      if (args[0] === 'builder') throw new Error('prune unavailable')
       return ''
     },
   })
@@ -171,66 +173,16 @@ test('build mode publishes multiple immutable digests, renews expired credential
     'PIPELINE',
   )
   assert.deepEqual(
-    commands.map((c) => (c[0] === 'image' || c[0] === 'builder' ? `${c[0]} ${c[1]}` : c[0])),
-    [
-      'build',
-      'login',
-      'push',
-      'image inspect',
-      'image rm',
-      'builder prune',
-      'build',
-      'login',
-      'push',
-      'image inspect',
-      'image rm',
-      'builder prune',
-    ],
+    commands.map((c) => c[0]),
+    ['build', 'login', 'push', 'image', 'build', 'login', 'push', 'image'],
   )
-  assert.deepEqual(commands[4], [
-    'image',
-    'rm',
-    '--force',
-    'registry.example.test/team/web:run-execution',
-  ])
-  assert.deepEqual(commands[5], ['builder', 'prune', '--all', '--force'])
-  assert.ok(commands[6].includes('production'))
+  assert.ok(commands[4].includes('production'))
   assert.equal(
     Object.keys(f.calls.find((c) => c.url.pathname.endsWith('/github/releases')).body.images)
       .length,
     2,
   )
   await assert.rejects(access(dockerConfig), { code: 'ENOENT' })
-})
-
-test('reclaim-disk false keeps the published image and build cache, and invalid values are rejected before exchanging identity', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'snapenvs-action-test-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
-  await writeFile(join(directory, 'Dockerfile'), 'FROM scratch\n')
-  const f = fixture({
-    INPUT_IMAGES: '',
-    GITHUB_WORKSPACE: directory,
-    'INPUT_RECLAIM-DISK': 'false',
-  })
-  const commands = []
-  await runAction({
-    ...f,
-    exec: async (command, args) => {
-      commands.push(args)
-      if (args[0] === 'image')
-        return JSON.stringify([`${args[2].split(':run-')[0]}@sha256:${'a'.repeat(64)}`])
-      return ''
-    },
-  })
-  assert.deepEqual(
-    commands.map((c) => c[0]),
-    ['build', 'login', 'push', 'image'],
-  )
-  for (const value of ['yes', '1', '']) {
-    const invalid = fixture({ 'INPUT_RECLAIM-DISK': value })
-    await assert.rejects(runAction(invalid), /reclaim-disk/)
-    assert.equal(invalid.calls.length, 0)
-  }
 })
 
 test('build failures are redacted, reported with the reserved sequence, and never deploy', async (t) => {
@@ -251,12 +203,25 @@ test('build failures are redacted, reported with the reserved sequence, and neve
     }),
     /Build failed/,
   )
-  const failure = f.calls.find((c) => c.url.pathname.endsWith('/build-failures')).body
+  const failure = f.calls.find((c) => c.url.pathname.endsWith('/build-reports')).body
+  assert.equal(failure.status, 'FAILED')
   assert.equal(failure.sequence, 42)
   assert.equal(failure.commitSha, sha)
   assert.doesNotMatch(failure.logs, /request-secret|credential-1|signed-identity|unsafe-value/)
   assert.ok(!f.calls.some((c) => c.url.pathname.endsWith('/github/releases')))
   await assert.rejects(access(dockerConfig), { code: 'ENOENT' })
+})
+
+test('reporting outages do not prevent a valid release or change its build outcome', async () => {
+  const f = fixture()
+  f.routes.set('/api/v1/ci/build-reports', () => f.respond({ detail: 'Unavailable' }, 503))
+  await runAction(f)
+  assert.ok(f.calls.some((c) => c.url.pathname.endsWith('/github/releases')))
+  assert.ok(
+    f.calls
+      .filter((c) => c.url.pathname.endsWith('/build-reports'))
+      .every((c) => c.body.status === 'SUCCEEDED'),
+  )
 })
 
 test('a lost release response retries the identical run and images', async () => {
@@ -374,6 +339,21 @@ test('validates digest inputs and API origin', () => {
   assert.equal(apiOrigin('http://localhost:8080'), 'http://localhost:8080')
 })
 
+test('a console workflow dispatch sends its build request ID to pin the reviewed plan', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'snapenvs-build-request-'))
+  try {
+    const path = join(directory, 'event.json')
+    const id = '01890fc4-4975-4e56-b0f8-834887c06823'
+    await writeFile(path, JSON.stringify({ inputs: { snapenvs_request: id } }))
+    const f = fixture({ GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_EVENT_PATH: path })
+    await runAction(f)
+    assert.deepEqual(f.calls.find((call) => call.url.pathname.endsWith('/github/plan')).body, {
+      buildRequestId: id,
+    })
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 test('expired push renews login without rebuilding; permanent failures and retry exhaustion stop', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'snapenvs-push-test-'))

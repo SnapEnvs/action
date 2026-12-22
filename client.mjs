@@ -21,6 +21,29 @@ export function redact(value, secrets) {
     .replace(/((?:password|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]')
 }
 
+export async function githubIdentity(environment, fetchImpl, audience) {
+  const url = new URL(environment.ACTIONS_ID_TOKEN_REQUEST_URL || 'https://invalid')
+  if (
+    url.protocol !== 'https:' ||
+    !url.hostname.endsWith('.actions.githubusercontent.com') ||
+    url.username ||
+    url.password
+  )
+    throw new Error('A GitHub OIDC request URL is required. Grant id-token: write to this job.')
+  url.searchParams.set('audience', audience)
+  const identityResponse = await fetchImpl(url, {
+    headers: { Authorization: `Bearer ${environment.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!identityResponse.ok)
+    throw new Error('GitHub could not issue an OIDC identity. Grant id-token: write.')
+  const identity = (await identityResponse.json()).value
+  if (typeof identity !== 'string' || !identity)
+    throw new Error('GitHub returned no OIDC identity.')
+  return identity
+}
+
 export function createClient({
   environment = process.env,
   fetchImpl = fetch,
@@ -42,25 +65,7 @@ export function createClient({
   async function exchange(force = false) {
     if (!force && credential && Date.parse(credential.expiresAt) > now() + 60000)
       return credential.token
-    const url = new URL(environment.ACTIONS_ID_TOKEN_REQUEST_URL || 'https://invalid')
-    if (
-      url.protocol !== 'https:' ||
-      !url.hostname.endsWith('.actions.githubusercontent.com') ||
-      url.username ||
-      url.password
-    )
-      throw new Error('A GitHub OIDC request URL is required. Grant id-token: write to this job.')
-    url.searchParams.set('audience', 'https://snapenvs.com')
-    const identityResponse = await fetchImpl(url, {
-      headers: { Authorization: `Bearer ${environment.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(15000),
-    })
-    if (!identityResponse.ok)
-      throw new Error('GitHub could not issue an OIDC identity. Grant id-token: write.')
-    const identity = (await identityResponse.json()).value
-    if (typeof identity !== 'string' || !identity)
-      throw new Error('GitHub returned no OIDC identity.')
+    const identity = await githubIdentity(environment, fetchImpl, 'https://snapenvs.com')
     secrets.push(identity)
     const response = await fetchImpl(`${base}/api/v1/ci/token/exchange`, {
       method: 'POST',
@@ -101,7 +106,10 @@ export function createClient({
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
             ...(path.endsWith('/plan')
-              ? { 'X-SnapEnvs-Build-Capabilities': 'build-artifacts-v1' }
+              ? {
+                  'X-SnapEnvs-Build-Capabilities': 'build-artifacts-v1',
+                  ...(purpose === 'PIPELINE' && { 'X-SnapEnvs-Build-Cache': 'registry-v1' }),
+                }
               : {}),
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),

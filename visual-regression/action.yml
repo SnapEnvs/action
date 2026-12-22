@@ -1,0 +1,35 @@
+name: SnapEnvs visual regression
+description: Compare a ready PR preview against approved PNGs from the PR base revision.
+runs:
+  using: composite
+  steps:
+    - name: Install pinned screenshot tools
+      shell: bash
+      run: |
+        test -n "$SNAPENVS_VISUAL_BASE_SHA"
+        cd "$GITHUB_ACTION_PATH"
+        npm ci --ignore-scripts --no-audit --no-fund
+        ./node_modules/.bin/playwright install --only-shell chromium
+    - name: Read the PR base references
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ env.SNAPENVS_VISUAL_BASE_SHA }}
+        path: visual-base
+        sparse-checkout: .snapenvs/visual-regression
+        persist-credentials: false
+    - name: Capture and compare
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/compare.mjs"
+    - name: Upload visual report
+      id: evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: snapenvs-visual-regression
+        path: visual-report/
+        if-no-files-found: error
+        retention-days: 14
+    - name: Report measurements and enforce tolerance
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ steps.evidence.outputs.artifact-id }}
+      run: node "$GITHUB_ACTION_PATH/publish.mjs"

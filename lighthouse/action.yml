@@ -1,0 +1,17 @@
+name: SnapEnvs Lighthouse audit
+description: Audit a ready preview and return route scores to its private SnapEnvs report.
+inputs:
+  project:
+    description: SnapEnvs project UUID.
+    required: true
+  attempt:
+    description: The snapenvs_request received by the dispatched workflow.
+    required: true
+  api-url:
+    description: SnapEnvs API origin.
+    default: https://snapenvs.com
+runs:
+  using: node24
+  main: index.mjs
+  post: post.mjs
+  post-if: always()

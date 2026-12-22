@@ -1,0 +1,9 @@
+{
+  "name": "@snapenvs/lighthouse-action",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "lighthouse": "13.8.0",
+    "puppeteer-core": "26.1.0"
+  }
+}
