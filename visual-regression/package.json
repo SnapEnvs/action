@@ -1,0 +1,11 @@
+{
+  "name": "@snapenvs/visual-regression",
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-concurrency=1 visual-regression.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.63.0",
+    "pngjs": "7.0.0"
+  }
+}

@@ -20,6 +20,16 @@ jobs:
           package-manager-cache: false
       - run: node --check index.mjs
       - run: node --test tests/*.test.mjs
+      - name: Check visual regression against a local preview
+        working-directory: visual-regression
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/playwright install --only-shell chromium
+          npm test
+      - name: Audit a private local example
+        run: |
+          npm ci --prefix lighthouse --ignore-scripts --no-audit --no-fund
+          node --test tests/lighthouse-smoke.mjs
       - name: Prepare local registry and source fixture
         run: |
           docker run -d --rm --name publisher-registry -p 127.0.0.1:5000:5000 \

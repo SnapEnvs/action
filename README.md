@@ -9,7 +9,17 @@ Build images on your GitHub runner and deploy previews using configuration store
 3. Under **Projects → your project → Pipeline**, select the repository. Save build context, Dockerfile, optional build target, port, health path, resources, runtime variables and migration command for every service. Paths are relative to the repository root. Store secrets in the project's Secrets tab and reference them with `secret:NAME`.
 4. Configure project add-ons and lifetime in SnapEnvs. Copy the generated workflow into `.github/workflows/preview.yml` in the application repository, including the default branch. Its published workflow reference is pinned to a full commit SHA.
 
-The reusable workflow uses an Ubuntu GitHub-hosted runner billed to the caller. Before building, it removes preinstalled toolchains the build does not use (Android SDK, .NET, GHC, CodeQL) and the runner's cached images; pass `free-runner-disk: false` to skip this. Each service builds sequentially with Docker, pushes to the SnapEnvs registry, and deploys the resulting immutable digest. After each push the Action removes the published image and the Docker build cache from the runner, so several services fit the GitHub-hosted disk. No `secrets: inherit` is needed. Your repository/organization's Actions policy must allow this Action and reusable workflow.
+The reusable workflow uses an Ubuntu GitHub-hosted runner billed to the caller. By default each service builds sequentially with Docker, pushes to the SnapEnvs registry, and deploys the resulting immutable digest. No `secrets: inherit` is needed. Your repository/organization's Actions policy must allow this Action and reusable workflow.
+
+## Docker layer cache
+
+The default build uses a fresh BuildKit builder for each artifact and stores intermediate layers in the managed registry. The control API grants cache access to the verified GitHub run and attempt for its project, registry space, immutable repository, branch, trust policy, artifact and platform. Provider and runtime builds use separate cache manifests. Registry storage budgets and retention apply to the cache. The registry publishes each manifest after its blobs, so concurrent exports expose complete snapshots.
+
+BuildKit resolves the current base image with `--pull` and checks each instruction, its inputs and its effective arguments. To reuse dependency installation after changing a class, copy the dependency manifests and resolve dependencies before copying application sources. Remote layer export covers intermediate stage filesystems. Files kept only in Dockerfile cache mounts stay with their builder. Build arguments are for non-secret values. Runtime secrets, the OIDC exchange and the registry login are outside the build context.
+
+In **Environment → Builds → Docker build cache**, select the service and choose **Rebuild without cache**. The dispatch creates a new tracked attempt on the environment's branch. It starts an isolated build for the service's configured artifact, including both phases of a Keycloak provider build when applicable. Services consuming the same named artifact receive its resulting digest. Other selected artifacts use their normal cache. A later GitHub attempt can use the shared cache again.
+
+The GitHub job summary and the SnapEnvs **Builds** history show the platform, cache outcome, builder-reported step numbers and operations, build and publication times, and the published digest. Manifest import time is shown when BuildKit reports it. Build time includes builder startup, import, lazy layer downloads and cache export, which can overlap with compilation. A missing manifest also covers eviction. BuildKit can import a manifest without finding a compatible layer. A selective skip carries the previously verified digest and has no build duration or cache hit. Cache import or export failures allow image publication to continue.
 
 ## Use the Action with an existing build
 
@@ -49,9 +59,18 @@ Both Action references must use a published full commit SHA. Each image output m
 | `images`       | empty                  | One `service=immutable-image` per line; empty builds every configured service |
 | `wait`         | `true`                 | Wait for the accepted generation to become ready                              |
 | `wait-seconds` | `600`                  | Readiness deadline, 1–3600 seconds                                            |
-| `reclaim-disk` | `true`                 | Remove the published image and build cache from the runner after each push    |
 
 Outputs: `environment-id`, `preview-url`, `configuration-revision`, `deployment-skipped`. A partial release can be accepted with `deployment-skipped: true` when another required service has not been published yet; this is not a running preview.
+
+## Selective builds
+
+Enable the repository's `selectiveBuild` policy in **Pipeline → Advanced → Build artifacts and add-ons**. The reusable workflow checks out full history. For direct Action use, check out the exact event SHA with `fetch-depth: 0` into a clean workspace. Set the Action or reusable workflow input `force-full-build: true` to rebuild all required images on the configured platform. A new run with this input bypasses whole-plan reuse for a managed PR. Retries within the same run attempt keep the pinned decisions.
+
+For each candidate, the Action compares its producing Git tree with the verified SHA and checks the managed manifest by digest. Missing history selects a full build. New artifacts, changed recipes and unavailable digests select a build for the affected artifact. A successful release always includes all images. An externally supplied `images` release supplies no selective-build provenance.
+
+The Action and reusable workflow expose `build-skipped` when every artifact was reused and `composition` as JSON for selective releases. The composition includes the immutable repository ID, requested commit, run and environment IDs, accepted generation, service-to-artifact mapping and each artifact's decision, reason, image, producing run, branch and SHA. The GitHub App includes these decisions and image origins in the PR summary for the verified head. Check the observed generation before reporting that the requested revision is serving.
+
+With `selectiveBuild.focusedPreview` enabled, SnapEnvs chooses runtime services for managed branch PRs from the full PR diff and transitive dependencies. Declare runtime links under `selectiveBuild.serviceDependencies`, for example `{"web":["api"],"api":["data"]}`. For these deployments the job summary and `composition.previewServices.included` and `.omitted` show the accepted selection. The `services` and `artifacts` mappings remain complete. Named destinations, uncertain changes and forced full builds keep the full composition.
 
 ## Registry authentication for custom publishers
 
@@ -120,7 +139,7 @@ The first plan request pins an immutable service configuration and project lifet
 
 The build plan contains build paths; runtime variables and project secrets are not injected into Docker builds. The existing release/status API can return the environment specification, including variable references, but never resolves project secrets for the runner. Credentials renew before expiry and immediately before publication after a long build. Docker credentials are stored in a temporary isolated directory and removed afterward. A bounded, redacted build failure is reported to SnapEnvs.
 
-Previews expire using the project's lifetime. Sleep, wake and early destruction remain available in SnapEnvs. Automatic PR comments, PR close/delete-branch cleanup, build arguments/secrets, remote build contexts, multi-platform builds and custom registry authentication are not provided by the default reusable workflow. Use your own build plus `images` for advanced builds. The standalone Action can run on a trusted runner with Node 24 Action support; automatic build mode requires Linux with Docker. The default workflow runs on `ubuntu-24.04`.
+Previews expire using the project's lifetime. Sleep, wake and early destruction remain available in SnapEnvs. Automatic PR comments, PR close/delete-branch cleanup, build secrets, remote build contexts, multi-platform builds and custom registry authentication are not provided by the default reusable workflow. Use your own build plus `images` for advanced builds. The standalone Action can run on a trusted runner with Node 24 Action support; automatic build mode requires Linux with Docker and the Buildx plugin with the docker-container driver. The default workflow runs on `ubuntu-24.04`.
 
 ## Development
 
@@ -137,3 +156,115 @@ Each run keeps its original destination, including retries and configuration edi
 builds. A destroyed or inaccessible target fails; its name is never used to find a replacement.
 Only the selected environment is redeployed. Its private access, wake policy, deadline and
 persistent add-ons remain in place. See [named environments](../../docs/named-environments.md).
+
+## Functional checks on ready PR previews
+
+Open **Pipeline → Preview checks → Functional preview test** for the source repository. Set a check name (for example **Checkout test**), a workflow filename, the exact name of the step that must pass, and a deadline in seconds. Select Mailpit if the suite reads the inbox. A versioned QA prerequisite such as `pending-order@1` keeps the suite waiting for that scenario. The repository grant must permit dispatch. The GitHub App needs Actions write, Checks write and Pull requests read on this repository.
+
+Add a separate workflow to the repository's **default branch**. The runner executes that trusted workflow against the ready preview. For example, a team with order and inbox scripts can configure **Find confirmation in Mailpit** as the required step. Use a published full commit of the companion Action distribution in place of the placeholder.
+
+```yaml
+name: Checkout suite
+on:
+  workflow_dispatch:
+    inputs:
+      snapenvs_request:
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  checkout-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Preview access
+        uses: SnapEnvs/action/functional-test@FULL_PUBLISHED_COMMIT_SHA
+        with:
+          project: YOUR_PROJECT_UUID
+          attempt: ${{ inputs.snapenvs_request }}
+      - name: Approve the test order
+        run: ./qa/approve-order
+      - name: Find confirmation in Mailpit
+        run: ./qa/assert-order-email
+```
+
+The job receives `SNAPENVS_PREVIEW_URL`, `SNAPENVS_PREVIEW_COOKIE`, `SNAPENVS_TEST_SHA` and `SNAPENVS_TEST_GENERATION`. For a homepage suite, the required step can run `curl --fail --silent --output /dev/null --cookie "$SNAPENVS_PREVIEW_COOKIE" "$SNAPENVS_PREVIEW_URL/"`. With Mailpit enabled, the job also gets `SNAPENVS_MAILPIT_URL` and `SNAPENVS_MAILPIT_COOKIE`. Mailpit machine access permits GET and HEAD. Use each cookie only at its own origin. Send the preview origin in the `Origin` header for POSTs. Correlate email assertions with the order or recipient created by this attempt. Keep cookies and inbox contents out of logs and artifacts. The companion revokes its credentials in its post step. Expiry is enforced by the gateway even if the runner disappears.
+
+SnapEnvs records the current repository ID, open PR, head SHA, generation and image digest and SHA of each service. The Check Run links to a project-authorized report. A check can be selected as a required status check in the repository's merge rules. **Run again** in the project's Pipeline tab starts a fresh suite attempt on the current generation and preserves earlier reports.
+
+## Visual regression on ready PR previews
+
+Open **Pipeline → Preview checks → Visual regression** for a GitHub repository. The GitHub App needs Actions write, Checks write and Pull requests read, and the repository grant must permit dispatch. Visual checks can run alongside functional tests. They have their own results and retries.
+
+1. Use **Install the GitHub Actions workflow** to copy the generated file to `.github/workflows/snapenvs-visual-regression.yml` on the default branch. Pin both `functional-test` and `visual-regression` to the same published Action commit containing these companions. Keep the two step names and the dispatch input intact.
+2. Specify up to ten paths, one per line, such as `/` and `/cart`. Use paths without query strings or fragments. Choose a viewport, a reference set such as `desktop`, and the percentage of pixels allowed to change on each route. For example, 0.1% allows 1,024 changed pixels at 1280 × 800.
+3. Select **Enable visual regression**. SnapEnvs waits for an open same-repository PR and its current, fully running preview. It pins the PR base commit, head SHA, environment generation and service composition. The customer workflow runs on the trusted default branch. The runner uses an expiring, generation-bound preview cookie and reads reference PNGs from the pinned base commit.
+4. Open the **SnapEnvs / Visual regression** check on the PR or select an attempt in **Visual reports**. The project report shows per-route measurements and links to the GitHub artifact. Extract the archive and open `index.html` to review the before, after and highlighted difference images. The artifact also includes `report.json`.
+
+### First references and updates
+
+A missing reference produces a candidate in `after/` and a neutral **BASELINE_REQUIRED** check if all other routes pass. Review the candidate and commit approved PNGs with their original filenames to `.snapenvs/visual-regression/<reference-set>/` on the PR base branch. Use **Run again** in SnapEnvs after those files land. Each filename identifies a route and viewport, so changing the route order preserves references. Use the same process to approve an intentional change. The Action never writes to the repository.
+
+The comparison counts exact pixel differences in the viewport at 1× scale. Exceeding the limit on any route, a failed capture or a malformed reference fails the check. Changes to the PR base or preview during the run invalidate the result. Configuration edits take effect on the next attempt.
+
+Use deterministic synthetic data safe for everyone who can read the repository's Actions artifacts. Screenshots stay in GitHub with a requested 14-day retention. SnapEnvs receives route measurements and the artifact ID. The browser uses a fresh context per route, light mode, UTC, reduced motion and same-origin resources. Host required fonts, scripts and styles on the preview origin.
+
+For a local test, run `npm ci --ignore-scripts` inside `visual-regression/`, then `npx playwright install --only-shell chromium` and `npm test`. Set `VISUAL_TEST_CHROME` to a local Chrome executable to skip the browser download. The test uses a temporary Git repository and a loopback preview.
+
+## Lighthouse audits on ready PR previews
+
+Open **Pipeline → Preview checks → Lighthouse audits** for a GitHub repository. Install the workflow below as
+`.github/workflows/snapenvs-lighthouse.yml` on its default branch. Use the full published commit
+of a distribution that contains the `lighthouse` companion. The console generates the example
+from the project's GitHub workflow pin. The GitHub App needs Actions write, Checks write and
+Pull requests read permissions, and the repository grant must allow dispatch.
+
+```yaml
+name: SnapEnvs Lighthouse
+on:
+  workflow_dispatch:
+    inputs:
+      snapenvs_request:
+        type: string
+        required: true
+permissions:
+  id-token: write
+jobs:
+  lighthouse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Lighthouse audit
+        uses: SnapEnvs/action/lighthouse@FULL_PUBLISHED_COMMIT_SHA
+        with:
+          project: YOUR_PROJECT_UUID
+          attempt: ${{ inputs.snapenvs_request }}
+```
+
+Enter 1 to 10 unique application paths, one per line, for example `/` and `/checkout`.
+Use the final path after redirects. Paths support letters, numbers, dots, hyphens,
+underscores, tildes and slashes. Query strings, fragments, dot segments and the reserved
+`/__snapenvs` area are excluded. Choose **Enable Lighthouse** to start automatic checks.
+The initial minimums are 75 for performance, 90 for accessibility, 80 for SEO and 90 for
+best practices. Set a minimum to 0 to measure a category without requiring a higher score.
+
+SnapEnvs dispatches one independent **SnapEnvs / Lighthouse** check per ready PR preview
+generation. The workflow and step names above are part of the integration. Keep this job
+on a trusted branch without checking out PR code. The Action installs locked dependencies
+with npm and uses Chrome on the runner. A short-lived, generation-bound cookie opens private
+pages in isolated browser contexts. The Action sends only the configured paths and four
+integer scores per path to SnapEnvs. It revokes access on submission, with a post step and
+expiry as fallbacks. Raw Lighthouse output, screenshots, page content and cookies stay out
+of reports and workflow artifacts.
+
+Every route must meet all four minimums. A missing score, failed navigation, redirect or
+incomplete report cannot pass. The check links to a project-authorized report with the
+original thresholds, scores, revision and service images. Open it from the check, **Audit
+reports** or the preview revision. **Run again** uses the latest settings for the current
+generation and preserves earlier attempts. Disabling audits keeps past reports and leaves
+functional preview tests and their promotion requirements unchanged.

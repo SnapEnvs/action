@@ -1,0 +1,20 @@
+name: SnapEnvs functional test access
+description: Open the preview and optional Mailpit inbox for the dispatched suite attempt.
+inputs:
+  project:
+    description: SnapEnvs project UUID.
+    required: true
+  attempt:
+    description: The snapenvs_request value supplied to workflow_dispatch.
+    required: true
+  kind:
+    description: The check requesting access (FUNCTIONAL or VISUAL_REGRESSION).
+    default: FUNCTIONAL
+  api-url:
+    description: SnapEnvs API origin.
+    default: https://snapenvs.com
+runs:
+  using: node24
+  main: index.mjs
+  post: post.mjs
+  post-if: always()

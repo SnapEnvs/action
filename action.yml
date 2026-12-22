@@ -12,7 +12,10 @@ inputs:
     description: SnapEnvs API origin.
     default: https://snapenvs.com
   images:
-    description: Optional service=image@sha256:digest lines from an existing build. Omit to build all configured services and push to the SnapEnvs registry.
+    description: Optional service=image@sha256:digest lines from an existing build. Omit to publish the complete manifest using the repository build plan.
+  force-full-build:
+    description: Build every configured artifact for this commit.
+    default: 'false'
   wait:
     description: Wait until the deployed generation is ready.
     default: 'true'
@@ -22,10 +25,11 @@ inputs:
   wait-interval:
     description: Seconds between readiness checks, from 1 to 30.
     default: '2'
-  reclaim-disk:
-    description: Remove each published image and the Docker build cache from the runner after its push, so several services build in sequence on a GitHub-hosted disk. Set false on a runner that keeps its own build cache.
-    default: 'true'
 outputs:
+  build-skipped:
+    description: Whether compatible images covered every required artifact.
+  composition:
+    description: Selective release decisions, producing revisions and digests as JSON.
   environment-id:
     description: SnapEnvs environment ID.
   preview-url:
